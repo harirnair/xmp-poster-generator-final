@@ -1,0 +1,459 @@
+import os
+import time
+import requests
+import threading
+import shutil
+import psutil
+import boto3
+from dotenv import load_dotenv
+from firebase_admin import credentials, initialize_app, firestore
+from runwayml import RunwayML
+
+import smtplib
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+from email.mime.base import MIMEBase
+from email import encoders
+import uuid
+import subprocess
+load_dotenv(override=True)
+# =========================
+# 🔧 CONFIG
+# =========================
+PROMPT_TEXT = "Pixar style character, face well lit, bright soft light on face, glowing Pixar skin tone, cheerful expression, detailed, stars and planets softly glowing in the background, space theme"
+
+# Firebase (only Firestore now)
+cred = credentials.Certificate(os.environ.get("json_file_name").strip())
+initialize_app(
+    cred
+)
+
+db = firestore.client()
+doc_ref = db.collection("videobacklog2")
+
+# RunwayML setup
+client = RunwayML(api_key=os.environ.get("RUNWAYML_API_SECRET").strip())
+
+# AWS S3 setup
+s3_client = boto3.client("s3")
+S3_BUCKET = os.environ.get("S3_BUCKET_NAME")
+
+def correct_video(input_file, output_file="corrected.mp4"):
+    """
+    Normalize video for WhatsApp and Runway API
+    """
+    cmd = [
+        "ffmpeg", "-y",  # overwrite
+        "-i", input_file,
+        "-vf", "scale=720:1280,setsar=1:1,fps=30",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-profile:v", "main",
+        "-level", "3.1",
+        "-pix_fmt", "yuv420p",
+        "-b:v", "1500k",
+        "-c:a", "aac",
+        "-b:a", "96k",
+        "-ac", "2",
+        "-ar", "44100",
+        "-movflags", "+faststart",
+        output_file
+    ]
+    subprocess.run(cmd, check=True)
+    print(f"[INFO] Corrected video saved -> {output_file}")
+    return output_file
+
+
+def make_whatsapp_ready(input_file, output_file):
+    """
+    Process a video with FFmpeg so it's safe for WhatsApp upload.
+    """
+    cmd = [
+        "ffmpeg", "-y",          # overwrite without asking
+        "-i", input_file,        # input file
+        "-vf", "scale=720:1280,setsar=1:1,fps=30",  # force portrait, aspect, fps
+        "-c:v", "libx264",       # H.264 encoder
+        "-preset", "veryfast",   # fast encode
+        "-profile:v", "main",    # WhatsApp safe
+        "-level", "3.1",         # WhatsApp safe
+        "-pix_fmt", "yuv420p",   # compatible pixel format
+        "-b:v", "1500k",         # reasonable video bitrate
+        "-c:a", "aac",           # audio codec
+        "-b:a", "96k",           # audio bitrate
+        "-ar", "44100",          # audio sample rate
+        "-movflags", "+faststart", # streaming optimization
+        output_file
+    ]
+    subprocess.run(cmd, check=True)
+    print(f"[INFO] Video processed for WhatsApp: {output_file}")
+
+
+# =========================
+# 🔧 HELPERS
+# =========================
+def clear_folder(folder_path):
+    if not os.path.exists(folder_path):
+        return
+    for filename in os.listdir(folder_path):
+        file_path = os.path.join(folder_path, filename)
+        try:
+            if os.path.isfile(file_path) or os.path.islink(file_path):
+                os.unlink(file_path)
+            elif os.path.isdir(file_path):
+                shutil.rmtree(file_path)
+        except Exception as e:
+            print(f"Failed to delete {file_path}. Reason: {e}")
+
+def download_runway_output(video_url, local_path):
+    with requests.get(video_url, stream=True) as r:
+        r.raise_for_status()
+        with open(local_path, "wb") as f:
+            for chunk in r.iter_content(chunk_size=8192):
+                f.write(chunk)
+
+def upload_to_s3(local_file, s3_key):
+    """Upload file to S3 and return public URL"""
+    try:
+        s3_client.upload_file(local_file, S3_BUCKET, s3_key, ExtraArgs={"ACL": "public-read","ContentType": "video/mp4"})
+        region = boto3.session.Session().region_name
+        return f"https://{S3_BUCKET}.s3.{region}.amazonaws.com/{s3_key}"
+    except Exception as e:
+        print("❌ S3 upload failed:", e)
+        return None
+
+def attach_and_send_email(recipient, subject, body, attachment_path, attachment_name=None):
+    try:
+        smtp_server = os.environ.get("SMTP_SERVER", "smtp.gmail.com")
+        smtp_port = int(os.environ.get("SMTP_PORT", 587))
+        smtp_user = os.environ.get("SMTP_USER")
+        smtp_pass = os.environ.get("SMTP_PASS")
+
+        if not smtp_user or not smtp_pass:
+            print("⚠️ SMTP credentials not set, skipping email send.")
+            return False
+
+        msg = MIMEMultipart()
+        msg["From"] = smtp_user
+        msg["To"] = recipient
+        msg["Subject"] = subject
+        msg.attach(MIMEText(body, "plain"))
+
+        with open(attachment_path, "rb") as f:
+            part = MIMEBase("application", "octet-stream")
+            part.set_payload(f.read())
+        encoders.encode_base64(part)
+        part.add_header(
+            "Content-Disposition",
+            f'attachment; filename="{attachment_name or os.path.basename(attachment_path)}"',
+        )
+        msg.attach(part)
+
+        with smtplib.SMTP(smtp_server, smtp_port) as server:
+            server.starttls()
+            server.login(smtp_user, smtp_pass)
+            server.sendmail(smtp_user, recipient, msg.as_string())
+
+        print(f"📧 Email with attachment sent to {recipient}")
+        return True
+
+    except Exception as e:
+        print("❌ Failed to send email:", e)
+        return False
+
+def kill(proc_pid):
+    try:
+        process = psutil.Process(proc_pid)
+        for proc in process.children(recursive=True):
+            proc.kill()
+        process.kill()
+    except Exception as e:
+        print("kill() error:", e)
+
+def sendVideoOnWhatsApp(phoneNumber,url):
+        print("sending msg")
+        username = "user"+str(uuid.uuid4())
+        username = username.split('-')[0]
+        print(phoneNumber)
+        phoneNumber = "91" + phoneNumber
+        data = {
+        "apiKey": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6IjY2MzRhNWJhMWYxYjE4MGI3MTliZTFiNyIsIm5hbWUiOiJCaWdXaWcgUGhvdG9ib290aCIsImFwcE5hbWUiOiJBaVNlbnN5IiwiY2xpZW50SWQiOiI2NjI4OWY4ZTcwNTkyODBjMTYwMzI0YmQiLCJhY3RpdmVQbGFuIjoiTk9ORSIsImlhdCI6MTcxNDcyNjMzMH0.X69CqFC-4vk8_RzSDfZcfQ96lntdPLovjzhB3fM-QZg",
+        "campaignName": "Blaize",
+        "destination": phoneNumber,
+        "userName": username,
+        "templateParams": [],
+        "media": {
+            "url": url,
+            "filename": "video.mp4"
+        }
+                
+         }
+
+        x = requests.post("https://backend.aisensy.com/campaign/t1/api/v2", json = data)
+        print(x.text) 
+# =========================
+# 🔧 SNAPSHOT LISTENER
+# =========================
+
+def reverse_and_stitch(input_video, output_video="stitched.mp4"):
+    """
+    Reverse a video and then stitch forward + reversed into one video.
+    Produces stitched.mp4 by default.
+    """
+    reversed_video = "reversed_temp.mp4"
+    concat_list = "concat_list.txt"
+
+    try:
+        # Step 1: Reverse video (both video & audio)
+        subprocess.run([
+            "ffmpeg", "-y",
+            "-i", input_video,
+            "-vf", "reverse",
+            "-af", "areverse",
+            reversed_video
+        ], check=True)
+
+        # Step 2: Create concat list
+        with open(concat_list, "w") as f:
+            f.write(f"file '{os.path.abspath(input_video)}'\n")
+            f.write(f"file '{os.path.abspath(reversed_video)}'\n")
+
+        # Step 3: Concatenate forward + reversed
+        subprocess.run([
+            "ffmpeg", "-y",
+            "-f", "concat", "-safe", "0",
+            "-i", concat_list,
+            "-c", "copy",
+            output_video
+        ], check=True)
+
+        print(f"✅ Stitched video saved as {output_video}")
+
+    except subprocess.CalledProcessError as e:
+        print("❌ FFmpeg failed:", e)
+
+    finally:
+        # Cleanup temp files
+        if os.path.exists(reversed_video):
+            os.remove(reversed_video)
+        if os.path.exists(concat_list):
+            os.remove(concat_list)
+def post_process(input_video, first_img, second_img, third_img, audio_file, output_video):
+    """
+    Overlay three PNGs (left, right, top-center) and replace/add audio track.
+    Produces iPhone-compatible MP4 (H.264 + AAC + yuv420p).
+    """
+    try:
+        cmd = [
+            "ffmpeg", "-y",
+            "-i", input_video,        # base video
+            "-i", first_img,          # overlay left
+            "-i", second_img,         # overlay right
+            "-i", third_img,          # overlay top-center
+            "-i", audio_file,         # audio track
+            "-filter_complex",
+            "[1:v]scale=200:-1[left];"                 # scale left image
+            "[2:v]scale=200:-1[right];"                # scale right image
+            "[3:v]scale=200:-1[top];"                  # scale top image
+            "[0:v][left]overlay=20:20[tmp1];"          # overlay left
+            "[tmp1][right]overlay=W-w-20:20[tmp2];"    # overlay right
+            "[tmp2][top]overlay=(W-w)/2:20[v]",        # overlay top-center
+            "-map", "[v]",
+            "-map", "4:a",                             # audio track
+            "-c:v", "libx264",
+            "-profile:v", "high",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-b:a", "128k",
+            "-movflags", "+faststart",
+            "-shortest",
+            output_video
+        ]
+        print("🔧 Running FFmpeg:\n", " ".join(cmd))
+        subprocess.run(cmd, check=True)
+        print(f"✅ iPhone-compatible video saved at {output_video}")
+    except subprocess.CalledProcessError as e:
+        print("❌ FFmpeg failed:", e)
+
+
+def download_from_s3(url, local_file="input.mp4"):
+    """Download file from S3 or any public URL"""
+    r = requests.get(url, stream=True)
+    if r.status_code == 200:
+        with open(local_file, "wb") as f:
+            for chunk in r.iter_content(1024*1024):
+                f.write(chunk)
+        print(f"[INFO] Downloaded file -> {local_file}")
+        return local_file
+    else:
+        raise Exception(f"Failed to download, status {r.status_code}")
+
+running = False
+starting = True
+docs = []
+callback_done = threading.Event()
+processedFiles = []
+
+def sortDocs(doc):
+    return doc._data["timestamp"]
+
+def on_snapshot(doc_snapshot, changes, read_time):
+    global docs, running
+
+    for change in changes:
+        if change.type.name == "ADDED":
+            print(f"📥 New doc detected: {change.document.id}")
+            docs.append(change.document)
+
+    if not running and len(docs) > 0:
+        running = True
+        docs.sort(key=sortDocs)
+        main_task()
+
+doc_ref.on_snapshot(on_snapshot)
+
+# =========================
+# 🔧 MAIN TASK
+# =========================
+def main_task():
+    global running
+
+    if len(docs) > 0:
+        doc = docs.pop(0)
+        filename = ""
+
+        print("Processing Firestore doc:", doc.id)
+
+        if doc.id not in processedFiles:
+            try:
+                filename = doc._data["filename"]
+            except Exception:
+                print("No fileName found in doc, deleting...")
+                doc.reference.delete()
+                return
+            input_url = doc._data.get("videoUrl")
+            name = doc._data.get("userName") or ""
+            whatsapp = doc._data.get("phone") or ""
+            email_addr = doc._data.get("email") or ""
+            
+            if not input_url:
+                print("No input URL found in doc, deleting...")
+                doc.reference.delete()
+                return
+            download_from_s3(input_url,"local.mp4")
+            correct_video("local.mp4")
+            s3_key = "corrected/" + filename
+               
+            corrected_url = upload_to_s3("corrected.mp4", s3_key)
+            
+
+
+            try:
+                task = client.video_to_video.create(
+                    model="gen4_aleph",
+                    video_uri=corrected_url,
+                    prompt_text=PROMPT_TEXT,
+                    ratio="720:1280",  # safer than 720:1280
+                ).wait_for_task_output()
+
+                print("🔎 RunwayML task result:", task)
+
+                # Ensure task succeeded
+                if task.status != "SUCCEEDED" or not task.output:
+                    raise Exception(f"No output video found in RunwayML response: {task}")
+
+                # RunwayML returns a list of URLs (strings)
+                runway_output_url = task.output[0]
+                print("✅ RunwayML generated video URL:", runway_output_url)
+
+                # Download output video locally
+                os.makedirs("downloads", exist_ok=True)
+                local_outfile = f"downloads/{filename}"
+                download_runway_output(runway_output_url, local_outfile)
+                print(f"📥 Video downloaded locally to {local_outfile}")
+
+                # 🔧 PLACEHOLDER: Add your post-processing logic here
+                # For example:
+                # post_processed_file = f"downloads/processed_{filename}"
+                # normalize_video(local_outfile, post_processed_file)
+                # local_outfile = post_processed_file  # overwrite for upload
+
+                # Upload (post-processed) video to S3
+                reverse_and_stitch(local_outfile)
+                
+                post_process(
+                    input_video="stitched.mp4",
+                    first_img="first.png",
+                    second_img="second.png",
+                    third_img="third.png",
+                    audio_file="audio.mp3",
+                    output_video="./downloads/final_out.mp4"
+                )
+                
+                make_whatsapp_ready("./downloads/final_out.mp4","fixed.mp4")
+                s3_key = "output_videos/" + filename
+               
+                output_url = upload_to_s3("fixed.mp4", s3_key)
+                print(output_url)
+                if not output_url:
+                    raise Exception("Failed to upload to S3")
+
+                print("📤 Uploaded processed video to:", output_url)
+
+                # Add entry to Firestore output collection
+                ts = time.time()
+                file_info = {
+                    "filename": filename,
+                    "timestamp": ts,
+                    "url": output_url,
+                    "name": name,
+                    "whatsapp": whatsapp,
+                    "email": email_addr,
+                }
+
+                processedFiles.append(doc.id)
+                db.collection(os.environ.get("output_server")).add(file_info)
+
+                # Send email with attachment
+                if len(email_addr)>0:
+                    email_body = f"Hi {name or 'there'},\n\n Thank you. Your Salesforce Reality Reimagined video is ready. You can download your Ai video here"
+                    attach_and_send_email(
+                        recipient=email_addr,
+                        subject="AI 360 - Blaize",
+                        body=email_body,
+                        attachment_path="./downloads/final_out.mp4",
+                        attachment_name=filename,
+                    )
+                    
+                elif len(whatsapp)>0:
+                    sendVideoOnWhatsApp(whatsapp,output_url)
+
+                # Delete original doc
+                doc.reference.delete()
+
+                # Cleanup
+                clear_folder("downloads")
+                print("✅ Processing completed for", filename)
+
+            except Exception as e:
+                print("❌ Error during processing:", e)
+                try:
+                    doc.reference.delete()
+                except Exception:
+                    pass
+                running = False
+                return
+
+            main_task()
+
+    else:
+        print("📭 No documents left, waiting...")
+        running = False
+
+
+if __name__ == "__main__":
+    print("🚀 Listener started, waiting for Firestore updates...")
+    try:
+        while True:
+            time.sleep(60)  # keep alive
+    except KeyboardInterrupt:
+        print("👋 Shutting down gracefully...")
